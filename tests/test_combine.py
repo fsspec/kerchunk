@@ -862,3 +862,120 @@ def test_chunk_error(refs):
     with pytest.raises(ValueError) as e:
         mzz.translate()
     assert "chunk size mismatch" in str(e.value)
+
+
+@pytest.fixture
+def cf_packed_refs(tmp_path):
+    def make_refs(start, attrs, fill_value=None):
+        path = str(tmp_path / f"packed-{start}.zarr")
+        group = zarr.open_group(path, mode="w", zarr_format=2)
+        group.create_array(
+            "x",
+            data=np.arange(start, start + 4),
+            chunks=(4,),
+            fill_value=None,
+            attributes={"_ARRAY_DIMENSIONS": ["x"]},
+        )
+        group.create_array(
+            "temperature",
+            data=np.array([0, 1, -99, 3], dtype="int16"),
+            chunks=(4,),
+            fill_value=fill_value,
+            attributes={"_ARRAY_DIMENSIONS": ["x"], **attrs},
+        )
+        return single_zarr(path, inline=0)
+
+    return make_refs
+
+
+@pytest.mark.parametrize(
+    ("attribute", "first", "second"),
+    [
+        ("scale_factor", 0.5, 0.25),
+        ("add_offset", 10.0, 20.0),
+        ("_FillValue", -99, -88),
+        ("missing_value", [-99, -98], [-88, -87]),
+        ("scale_factor", 0.5, None),
+    ],
+)
+def test_cf_packing_mismatch(cf_packed_refs, attribute, first, second):
+    refs = [
+        cf_packed_refs(0, {attribute: first}),
+        cf_packed_refs(4, {attribute: second} if second is not None else {}),
+    ]
+
+    with pytest.raises(ValueError, match=rf"temperature.*{attribute}"):
+        MultiZarrToZarr(refs, concat_dims=["x"]).translate()
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_zarr_fill_value_mismatch(cf_packed_refs, append):
+    first = cf_packed_refs(0, {"scale_factor": 0.5}, fill_value=-99)
+    second = cf_packed_refs(4, {"scale_factor": 0.5}, fill_value=-88)
+    if append:
+        original = MultiZarrToZarr([first], concat_dims=["x"]).translate()
+        combine = MultiZarrToZarr.append([second], original, concat_dims=["x"])
+    else:
+        combine = MultiZarrToZarr([first, second], concat_dims=["x"])
+
+    with pytest.raises(ValueError, match=r"temperature.*fill_value"):
+        combine.translate()
+
+
+def test_cf_packing_mismatch_leaves_output_untouched(cf_packed_refs):
+    refs = [
+        cf_packed_refs(0, {"scale_factor": 0.5}),
+        cf_packed_refs(4, {"scale_factor": 0.25}),
+    ]
+    out = {}
+    combine = MultiZarrToZarr(refs, concat_dims=["x"], out=out)
+    with pytest.raises(ValueError, match=r"temperature.*scale_factor"):
+        combine.translate()
+    assert out == {}
+
+
+def test_cf_packing_mismatch_leaves_parquet_append_untouched(cf_packed_refs, tmp_path):
+    pytest.importorskip("fastparquet")
+    from fsspec.implementations.reference import LazyReferenceMapper
+
+    fs = fsspec.filesystem("memory")
+    path = f"memory://{tmp_path.name}/refs.parquet"
+    out = LazyReferenceMapper.create(path, fs=fs, record_size=1)
+    first = cf_packed_refs(0, {"scale_factor": 0.5})
+    MultiZarrToZarr([first], concat_dims=["x"], out=out).translate()
+    before = fs.cat(fs.find(path))
+
+    out = LazyReferenceMapper(path, fs=fs)
+    appended = [
+        cf_packed_refs(4, {"scale_factor": 0.5}),
+        cf_packed_refs(8, {"scale_factor": 0.25}),
+    ]
+    combine = MultiZarrToZarr.append(appended, out, concat_dims=["x"])
+
+    with pytest.raises(ValueError, match=r"temperature.*scale_factor"):
+        combine.translate()
+    assert fs.cat(fs.find(path)) == before
+
+
+def test_matching_cf_packing_preserves_decoded_values(cf_packed_refs):
+    packing = {
+        "scale_factor": 0.5,
+        "add_offset": 10.0,
+        "missing_value": [-99, float("nan")],
+    }
+    refs = [
+        cf_packed_refs(0, {**packing, "long_name": "first"}),
+        cf_packed_refs(4, {**packing, "long_name": "second"}),
+    ]
+    combined = MultiZarrToZarr(refs, concat_dims=["x"]).translate()
+
+    with xr.open_dataset(
+        refs_as_store(combined),
+        engine="zarr",
+        backend_kwargs={"consolidated": False, "zarr_format": 2},
+    ) as dataset:
+        np.testing.assert_allclose(
+            dataset["temperature"],
+            [10.0, 10.5, np.nan, 11.5, 10.0, 10.5, np.nan, 11.5],
+        )
+        assert dataset["temperature"].attrs["long_name"] == "first"
