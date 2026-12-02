@@ -34,6 +34,9 @@ class MultiZarrToZarr:
     """
     Combine multiple kerchunk'd datasets into a single logical aggregate dataset
 
+    Input arrays combined into the same output array must have matching CF
+    scale, offset and missing-value metadata, including the Zarr fill value.
+
     :param path: str, list(str) or list(dict)
         Local paths, each containing a references JSON; or a list of references dicts.
         You may pass a list of reference dicts only, but then they will not have assicuated
@@ -147,6 +150,8 @@ class MultiZarrToZarr:
             raise ValueError("Values being mapped cannot also be identical")
         self.preprocess = preprocess
         self.postprocess = postprocess
+        self._has_external_output = out is not None
+        self._checked_coordinates = None
         self.out = out if out is not None else {}
         self.coos = None
         self.done = set()
@@ -412,6 +417,10 @@ class MultiZarrToZarr:
         """
         Write coordinate arrays into the output
         """
+        if self._has_external_output:
+            # A caller-owned output may persist updates as they are made.
+            self._checked_coordinates = self._map_chunks(check_only=True)
+
         kv = {}
         store = zarr.storage.MemoryStore(kv)
         group = zarr.open_group(store, zarr_format=2, use_consolidated=False)
@@ -477,6 +486,11 @@ class MultiZarrToZarr:
 
     def second_pass(self):
         """map every input chunk to the output"""
+        self._map_chunks(coordinates=self._checked_coordinates)
+        self._checked_coordinates = None
+        self.done.add(3)
+
+    def _map_chunks(self, *, check_only=False, coordinates=None):
         # TODO: this stage cannot be rerun without clearing and rerunning store_coords too,
         #  because some code runs dependent on the current state of self.out
         chunk_sizes = {}  #
@@ -484,6 +498,8 @@ class MultiZarrToZarr:
         dont_skip = set()
         did_them = set()
         no_deps = None
+        checked_metadata = {}
+        checked_coordinates = []
 
         for i, fs in enumerate(self.fss):
             to_download = {}
@@ -497,16 +513,21 @@ class MultiZarrToZarr:
                 no_deps = set(self.coo_map) - all_deps
 
             # Coordinate values for the whole of this dataset
-            cvalues = {
-                c: self._get_value(i, z, c, fn=self._paths[i]) for c in self.coo_map
-            }
-            var = cvalues.get("var", None)
-            for c, cv in cvalues.copy().items():
-                if isinstance(cv, np.ndarray):
-                    cv = cv.ravel()
-                if isinstance(cv, (np.ndarray, list, tuple)):
-                    cv = tuple(sorted(set(cv)))[0]
-                    cvalues[c] = cv
+            if coordinates is None:
+                cvalues = {
+                    c: self._get_value(i, z, c, fn=self._paths[i]) for c in self.coo_map
+                }
+                var = cvalues.get("var", None)
+                for c, cv in cvalues.copy().items():
+                    if isinstance(cv, np.ndarray):
+                        cv = cv.ravel()
+                    if isinstance(cv, (np.ndarray, list, tuple)):
+                        cv = tuple(sorted(set(cv)))[0]
+                        cvalues[c] = cv
+                if check_only:
+                    checked_coordinates.append((var, cvalues))
+            else:
+                var, cvalues = coordinates[i]
 
             dirs = fs.ls("", detail=False)
             while dirs:
@@ -518,14 +539,15 @@ class MultiZarrToZarr:
                 if f"{v}/.zgroup" in fns:
                     # recurse into groups - copy meta, add to dirs to process and don't look
                     # for references in this dir
-                    metadata = asyncio.run(
-                        self._read_meta_files(m, [f"{v}/.zgroup", f"{v}/.zattrs"])
-                    )
-                    self.out.update(metadata)
+                    if not check_only:
+                        metadata = asyncio.run(
+                            self._read_meta_files(m, [f"{v}/.zgroup", f"{v}/.zattrs"])
+                        )
+                        self.out.update(metadata)
                     dirs.extend([f for f in fns if not f.startswith(f"{v}/.z")])
                     continue
                 if v in self.identical_dims:
-                    if f"{v}/.zarray" in self.out:
+                    if check_only or f"{v}/.zarray" in self.out:
                         continue
                     for k in fs.ls(v, detail=False):
                         if k.startswith(f"{v}/"):
@@ -557,6 +579,8 @@ class MultiZarrToZarr:
                     # this is an input coordinate
                     # a coordinate is any array appearing in its own or other array's _ARRAY_DIMENSIONS
                     skip.add(v)
+                    if check_only:
+                        continue
                     for k in fs.ls(v, detail=False):
                         if k.rsplit("/", 1)[-1].startswith(".z"):
                             self.out[k] = fs.cat(k)
@@ -570,9 +594,38 @@ class MultiZarrToZarr:
                     c for c in self.concat_dims if c not in coords and c != "var"
                 ] + coords
 
+                output_name = var or v
+                array_key = f"{output_name}/.zarray"
+                attrs_key = f"{output_name}/.zattrs"
+                if coordinates is None:
+                    incoming = _cf_packing(zarray, zattrs)
+                    if output_name not in checked_metadata:
+                        previous_array = self.out.get(array_key)
+                        checked_metadata[output_name] = (
+                            _cf_packing(
+                                ujson.loads(previous_array),
+                                ujson.loads(self.out.get(attrs_key, "{}")),
+                            )
+                            if previous_array is not None
+                            else incoming
+                        )
+                    for attr, previous in checked_metadata[output_name].items():
+                        value = incoming[attr]
+                        # Equal NaN markers compare unequal after separate JSON reads.
+                        if previous != value and ujson.dumps(previous) != ujson.dumps(
+                            value
+                        ):
+                            raise ValueError(
+                                f"Cannot combine {output_name!r}: {attr} differs "
+                                f"in input {i} (file {self._paths[i]}): "
+                                f"{previous!r} != {value!r}"
+                            )
+                if check_only:
+                    continue
+
                 # create output array, accounting for shape, chunks and dim dependencies
-                if (var or v) not in did_them:
-                    did_them.add(var or v)
+                if output_name not in did_them:
+                    did_them.add(output_name)
                     shape = []
                     ch = []
                     for c in coord_order:
@@ -589,12 +642,11 @@ class MultiZarrToZarr:
                     zarray["shape"] = shape
                     zarray["chunks"] = ch
                     zattrs["_ARRAY_DIMENSIONS"] = coord_order
-                    self.out[f"{var or v}/.zarray"] = ujson.dumps(zarray)
+                    self.out[array_key] = ujson.dumps(zarray)
                     # other attributes copied as-is from first occurrence of this array
-                    self.out[f"{var or v}/.zattrs"] = ujson.dumps(zattrs)
+                    self.out[attrs_key] = ujson.dumps(zattrs)
                 else:
-                    k = self.out[f"{var or v}/.zarray"]
-                    ch = ujson.loads(k)["chunks"]
+                    ch = ujson.loads(self.out[array_key])["chunks"]
 
                 for fn in fns:
                     # loop over the chunks and copy the references
@@ -633,7 +685,7 @@ class MultiZarrToZarr:
                 bits = fs.cat(list(to_download.values()))
                 for key, fn in to_download.items():
                     self.out[key] = bits[fn]
-        self.done.add(3)
+        return checked_coordinates
 
     def translate(self, filename=None, storage_options=None):
         """Perform all stages and return the resultant references dict
@@ -660,6 +712,16 @@ class MultiZarrToZarr:
             with fsspec.open(filename, mode="wt", **(storage_options or {})) as f:
                 ujson.dump(out, f)
         return out
+
+
+def _cf_packing(zarray, zattrs):
+    return {
+        "scale_factor": zattrs.get("scale_factor"),
+        "add_offset": zattrs.get("add_offset"),
+        "_FillValue": zattrs.get("_FillValue"),
+        "missing_value": zattrs.get("missing_value"),
+        "fill_value": zarray.get("fill_value"),
+    }
 
 
 def _reorganise(coos):
