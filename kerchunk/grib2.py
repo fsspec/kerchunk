@@ -410,7 +410,10 @@ def grib_tree(
     The iterable input groups should be a collection of results from scan_grib. Multiple grib files can
     be processed together to produce an FMRC like collection.
     The time (reference_time) and step coordinates will be used as concat_dims in the MultiZarrToZarr
-    aggregation. Each variable name will become a group with nested subgroups representing the grib
+    aggregation. A group of ensemble forecasts also uses the number coordinate to distinguish
+    ensemble members. All messages within that group must have a number coordinate.
+    Missing forecasts in an ensemble group use the array fill values.
+    Each variable name will become a group with nested subgroups representing the grib
     step type and grib level. The resulting hierarchy can be opened as a zarr_group or a xarray datatree.
     Grib message variable names that decode as "unknown" are dropped
     Grib typeOfLevel attributes that decode as unknown are treated as a single group
@@ -518,10 +521,20 @@ def grib_tree(
 
     concat_dims = ["time", "step"]
     identical_dims = ["longitude", "latitude"]
-    for path in aggregations.keys():
+    for path, groups in aggregations.items():
         # Parallelize this step!
         catdims = concat_dims.copy()
         idims = identical_dims.copy()
+
+        number_presence = {"number/.zarray" in group["refs"] for group in groups}
+        ensemble = number_presence == {True}
+        if number_presence == {False, True}:
+            raise ValueError(
+                f"GRIB group {path!r} mixes messages with and without "
+                "an ensemble member number"
+            )
+        if ensemble:
+            catdims.append("number")
 
         level_dimension_value_count = len(aggregation_dims.get(path, ()))
         level_group_name = path.split("/")[-1]
@@ -545,12 +558,30 @@ def grib_tree(
         )
 
         mzz = MultiZarrToZarr(
-            aggregations[path],
+            groups,
             remote_options=remote_options,
             concat_dims=catdims,
             identical_dims=idims,
         )
         group = mzz.translate()
+
+        if ensemble:
+            # A missing member/step chunk must not decode as zero or the Unix epoch.
+            for name in (path.split("/", 1)[0], "valid_time"):
+                key = f"{name}/.zarray"
+                if key not in group["refs"]:
+                    continue
+                metadata = ujson.loads(group["refs"][key])
+                if metadata["fill_value"] is not None:
+                    continue
+                dtype = np.dtype(metadata["dtype"])
+                if dtype.kind == "f":
+                    metadata["fill_value"] = "NaN"
+                elif name == "valid_time" and dtype.kind == "i":
+                    metadata["fill_value"] = np.iinfo(dtype).min
+                else:
+                    continue
+                group["refs"][key] = ujson.dumps(metadata)
 
         for key, value in group["refs"].items():
             if key not in [".zattrs", ".zgroup"]:

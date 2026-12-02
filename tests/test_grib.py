@@ -125,6 +125,57 @@ def test_grib_tree():
     assert np.isnan(zg["refc/instant/atmosphere/step"].fill_value)
 
 
+@pytest.mark.parametrize("members", [[0, 4, 9], [0], [None, 0]])
+def test_grib_tree_preserves_ensemble_members(tmp_path, members):
+    path = tmp_path / "ensemble.grib2"
+    expected = {}
+    with path.open("wb") as output:
+        for step in [6, 0]:
+            for member in reversed(members):
+                if (step, member) == (6, 4):
+                    continue
+                handle = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
+                try:
+                    eccodes.codes_set(handle, "shortName", "t")
+                    if member is not None:
+                        eccodes.codes_set(handle, "productDefinitionTemplateNumber", 1)
+                        eccodes.codes_set(handle, "perturbationNumber", member)
+                    eccodes.codes_set(handle, "forecastTime", step)
+                    values = np.full(
+                        eccodes.codes_get_size(handle, "values"),
+                        250.0 + step + (member or 0),
+                    )
+                    eccodes.codes_set_values(handle, values)
+                    eccodes.codes_write(handle, output)
+                finally:
+                    eccodes.codes_release(handle)
+                expected[step, member] = values
+
+    scanned = scan_grib(str(path))
+    if None in members:
+        with pytest.raises(
+            ValueError, match="with and without an ensemble member number"
+        ):
+            grib_tree(scanned)
+        return
+
+    decoded = grib_tree(scanned)
+    store = fs_as_store(fsspec.filesystem("reference", fo=decoded))
+    with xr.open_datatree(
+        store, engine="zarr", consolidated=False, decode_timedelta=True
+    ) as tree:
+        forecast = tree["t/instant/surface"]["t"]
+        assert "number" in forecast.dims
+        np.testing.assert_array_equal(forecast["number"], members)
+        for (step, member), values in expected.items():
+            cell = forecast.sel(step=np.timedelta64(step, "h"), number=member)
+            np.testing.assert_array_equal(cell.values.ravel(), values)
+        if len(members) > 1:
+            missing = forecast.sel(step=np.timedelta64(6, "h"), number=4)
+            assert np.isnan(missing).all()
+            assert np.isnat(missing["valid_time"]).all()
+
+
 # The following two tests use json fixture data generated from calling scan grib
 #   scan_grib("testdata/hrrr.t01z.wrfsubhf00.grib2")
 #   scan_grib("testdata/hrrr.t01z.wrfsubhf01.grib2")
