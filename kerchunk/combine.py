@@ -1,5 +1,6 @@
 import asyncio
 import collections.abc
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import re
 from typing import List
@@ -527,7 +528,7 @@ class MultiZarrToZarr:
                 if v in self.identical_dims:
                     if f"{v}/.zarray" in self.out:
                         continue
-                    for k in fs.ls(v, detail=False):
+                    for k in _zarray_first(fns, v):
                         if k.startswith(f"{v}/"):
                             self.out[k] = fs.references[k]
                     continue
@@ -557,7 +558,7 @@ class MultiZarrToZarr:
                     # this is an input coordinate
                     # a coordinate is any array appearing in its own or other array's _ARRAY_DIMENSIONS
                     skip.add(v)
-                    for k in fs.ls(v, detail=False):
+                    for k in _zarray_first(fns, v):
                         if k.rsplit("/", 1)[-1].startswith(".z"):
                             self.out[k] = fs.cat(k)
                         else:
@@ -660,6 +661,14 @@ class MultiZarrToZarr:
             with fsspec.open(filename, mode="wt", **(storage_options or {})) as f:
                 ujson.dump(out, f)
         return out
+
+
+def _zarray_first(keys, variable):
+    """Parquet reference stores need the array shape before the first chunk."""
+    metadata = f"{variable}/.zarray"
+    if metadata in keys:
+        yield metadata
+    yield from (key for key in keys if key != metadata)
 
 
 def _reorganise(coos):
@@ -821,7 +830,9 @@ def auto_dask(
     single_driver: class
         class with ``translate()`` method
     single_kwargs: to pass to single-input driver
-    mzz_kwargs: passed to ``MultiZarrToZarr`` for each batch
+    mzz_kwargs: dict
+        Arguments for ``MultiZarrToZarr``. If you supply an ``out`` mapping,
+        the final combine writes to it in the calling process after the batches complete.
     n_batches: int
         Number of MZZ instances in the first combine stage. Maybe set equal
         to the number of dask workers, or a multple thereof.
@@ -829,20 +840,39 @@ def auto_dask(
     remote_options: dict
         To fsspec for opening the remote files
     filename: str | None
-        Ouput filename, if writing
+        Filename for JSON output, if writing.
     output_options
         If ``filename`` is not None, open it with these options
 
     Returns
     -------
     reference set
+
+    Examples
+    --------
+    Write combined references for a list of NetCDF4 files to a Parquet directory::
+
+        from fsspec.implementations.reference import LazyReferenceMapper
+        from kerchunk.combine import auto_dask
+        from kerchunk.hdf import SingleHdf5ToZarr
+
+        out = LazyReferenceMapper.create("combined.parquet")
+        auto_dask(
+            ["part1.nc", "part2.nc"],
+            SingleHdf5ToZarr,
+            single_kwargs={},
+            mzz_kwargs={"concat_dims": ["time"], "out": out},
+            n_batches=2,
+        )
     """
     import dask
 
     # make delayed functions
     single_task = dask.delayed(lambda x: single_driver(x, **single_kwargs).translate())
+    mzz_kwargs = mzz_kwargs.copy()
     post = mzz_kwargs.pop("postprocess", None)
     inline = mzz_kwargs.pop("inline_threshold", None)
+    out = mzz_kwargs.pop("out", None)
     # TODO: if single files produce list of reference sets (e.g., grib2)
     batch_task = dask.delayed(
         lambda u, x: MultiZarrToZarr(
@@ -856,8 +886,8 @@ def auto_dask(
 
     # sort out kwargs
     dims = mzz_kwargs.get("concat_dims", [])
-    dims += [k for k in mzz_kwargs.get("coo_map", []) if k not in dims]
-    kwargs = {"concat_dims": dims}
+    extra_dims = [k for k in mzz_kwargs.get("coo_map", []) if k not in dims]
+    kwargs = {"concat_dims": dims + extra_dims, "out": out}
     if post:
         kwargs["postprocess"] = post
     if inline:
@@ -865,11 +895,14 @@ def auto_dask(
     for field in ["remote_protocol", "remote_options", "coo_dtypes", "identical_dims"]:
         if field in mzz_kwargs:
             kwargs[field] = mzz_kwargs[field]
-    final_task = dask.delayed(
-        lambda x: MultiZarrToZarr(
-            x, remote_options=remote_options, remote_protocol=remote_protocol, **kwargs
+
+    def final_combine(batches):
+        return MultiZarrToZarr(
+            batches,
+            remote_options=remote_options,
+            remote_protocol=remote_protocol,
+            **kwargs,
         ).translate(filename, output_options)
-    )
 
     # make delayed calls
     tasks = [single_task(u) for u in urls]
@@ -881,7 +914,19 @@ def auto_dask(
         if in_tasks:
             # skip if on last iteration and no remaining tasks
             tasks2.append(batch_task(u, in_tasks))
-    return dask.compute(final_task(tasks2))[0]
+    if out is not None:
+        # A caller-owned output mapping need not be serializable by distributed workers.
+        batches = dask.compute(tasks2)[0]
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            # MultiZarrToZarr runs its own event loop to read Zarr metadata.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(final_combine, batches).result()
+        return final_combine(batches)
+    return dask.compute(dask.delayed(final_combine)(tasks2))[0]
 
 
 class JustLoad:
