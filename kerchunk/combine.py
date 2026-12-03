@@ -34,6 +34,10 @@ class MultiZarrToZarr:
     """
     Combine multiple kerchunk'd datasets into a single logical aggregate dataset
 
+    Call :meth:`translate` to create the initial combined reference set. To extend it,
+    pass the new inputs and the existing reference set to :meth:`append`, then call
+    :meth:`translate` on the returned object.
+
     :param path: str, list(str) or list(dict)
         Local paths, each containing a references JSON; or a list of references dicts.
         You may pass a list of reference dicts only, but then they will not have assicuated
@@ -92,9 +96,6 @@ class MultiZarrToZarr:
         This allows you to supply an fsspec.implementations.reference.LazyReferenceMapper
         to write out parquet as the references get filled, or some other dictionary-like class
         to customise how references get stored
-    :param append: bool
-        If True, will load the references specified by out and add to them rather than starting
-        from scratch. Assumes the same coordinates are being concatenated.
     """
 
     inline: int
