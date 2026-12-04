@@ -233,7 +233,7 @@ class SingleHdf5ToZarr:
                 if isinstance(v, (str, int, float)):
                     upd[n] = v
                 elif isinstance(v, (tuple, set, list)) and all(
-                    isinstance(_, (str, int, float)) for _ in v
+                    _is_json_value(_) for _ in v
                 ):
                     upd[n] = list(v)
                 else:
@@ -785,6 +785,13 @@ class SingleHdf5ToZarr:
             if filter_mask is not None and filter_mask != 0:
                 filters[:] = filter_filters_by_mask(filters, filter_mask)
             return stinfo
+
+
+def _is_json_value(value):
+    """Whether an attribute contains scalars or nested lists of scalars."""
+    return isinstance(value, (str, int, float)) or (
+        isinstance(value, list) and all(_is_json_value(item) for item in value)
+    )
 
 
 def _read_unsupported_direct(dset, slc: Union[slice, Tuple[slice, ...]] = slice(None)):
