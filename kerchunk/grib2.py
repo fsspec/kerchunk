@@ -79,6 +79,26 @@ def _split_file(f: io.FileIO, skip=0):
             break
 
 
+def _sanitize_attr_value(value):
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind == "S":
+            return value.astype(str).tolist()
+        return value.tolist()
+    if isinstance(value, np.generic):
+        if isinstance(value, np.bytes_):
+            return value.decode("utf-8", errors="replace")
+        return value.item()
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_attr_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_attr_value(v) for k, v in value.items()}
+    return value
+
+
+def _sanitize_attrs(attrs):
+    return {k: _sanitize_attr_value(v) for k, v in attrs.items()}
+
+
 def _store_array(store, z, data, var, inline_threshold, offset, size, attr):
     nbytes = data.dtype.itemsize
     for i in data.shape:
@@ -117,7 +137,7 @@ def _store_array(store, z, data, var, inline_threshold, offset, size, attr):
             compressor=None,
         )
         store[f"{var}/" + ".".join(["0"] * len(shape))] = ["{{u}}", offset, size]
-    d.attrs.update(attr)
+    d.attrs.update(_sanitize_attrs(attr))
 
 
 def contains_valid_level(message_keys: Set) -> bool:
@@ -233,7 +253,7 @@ def scan_grib(
             if "GRIB_centreDescription" in global_attrs:
                 # follow CF compliant renaming from cfgrib
                 global_attrs["institution"] = global_attrs["GRIB_centreDescription"]
-            z.attrs.update(global_attrs)
+            z.attrs.update(_sanitize_attrs(global_attrs))
 
             if data_size < inline_threshold:
                 # read the data
