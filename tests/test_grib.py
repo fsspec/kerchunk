@@ -12,6 +12,8 @@ from fsspec.implementations.asyn_wrapper import AsyncFileSystemWrapper
 from kerchunk.grib2 import (
     scan_grib,
     _split_file,
+    _store_array,
+    _sanitize_attrs,
     GribToZarr,
     grib_tree,
     correct_hrrr_subhf_step,
@@ -451,3 +453,55 @@ def test_extract_methods_grib_parameter(zarr_tree_and_datatree_instance):
 
     # checking if level in each series data
     assert all(list(map(lambda data: "level" in data.keys(), grib_metadata)))
+
+
+def test_store_array_sanitizes_numpy_array_and_scalar_attrs():
+    """Regression test for #518: GRIB attributes that are numpy arrays/scalars."""
+    from kerchunk.utils import dict_to_store, translate_refs_serializable
+
+    attrs = {
+        "GRIB_name": "Temperature",
+        "GRIB_pv": np.array([0.0, 100.0, 200.0], dtype=np.float64),
+        "GRIB_pl": np.array([[1, 2], [3, 4]], dtype=np.int32),
+        "GRIB_nv": np.int64(3),
+        "GRIB_flags": np.bool_(True),
+        "GRIB_bytes_arr": np.array([b"ab", b"cd"]),
+        "GRIB_nested": {"levels": (np.int64(10), np.array([20.5, 30.5]))},
+    }
+
+    # Test both inline and reference storage branches
+    for inline_threshold in (1000, 1):
+        store_dict = {}
+        store = dict_to_store(store_dict)
+        z = zarr.open_group(store, zarr_format=2)
+        data = np.zeros((2, 2), dtype=np.float32)
+
+        _store_array(
+            store_dict,
+            z,
+            data,
+            "t",
+            inline_threshold=inline_threshold,
+            offset=0,
+            size=16,
+            attr=attrs,
+        )
+
+        stored = dict(z["t"].attrs)
+        assert stored["GRIB_name"] == "Temperature"
+        assert stored["GRIB_pv"] == [0.0, 100.0, 200.0]
+        assert stored["GRIB_pl"] == [[1, 2], [3, 4]]
+        assert stored["GRIB_nv"] == 3
+        assert stored["GRIB_flags"] is True
+        assert stored["GRIB_bytes_arr"] == ["ab", "cd"]
+        assert stored["GRIB_nested"] == {"levels": [10, [20.5, 30.5]]}
+
+        # Confirm serialized .zattrs parses cleanly as JSON
+        translate_refs_serializable(store_dict)
+        parsed = ujson.loads(store_dict["t/.zattrs"])
+        assert parsed["GRIB_pv"] == [0.0, 100.0, 200.0]
+
+
+def test_sanitize_attrs_preserves_plain_python_values():
+    raw = {"str": "ok", "int": 7, "float": 1.25, "none": None, "list": [1, 2]}
+    assert _sanitize_attrs(raw) == raw
