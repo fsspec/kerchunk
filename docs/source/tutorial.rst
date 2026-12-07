@@ -156,6 +156,43 @@ The reference json we have just generated can now be opened to reveal a single v
     Wall time: 40.9 ms
 
 
+Combining unconsolidated Zarr v2 stores
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:class:`~kerchunk.combine.MultiZarrToZarr` takes reference sets, not paths to
+ordinary Zarr stores. For Zarr v2 inputs without a ``.zmetadata`` file,
+use :func:`~kerchunk.zarr.single_zarr` to build one reference set per store.
+This does not require consolidating or modifying the source stores.
+
+The following example creates two local inputs and opens their combined
+references with Xarray:
+
+.. code-block:: python
+
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    import xarray as xr
+    from kerchunk.combine import MultiZarrToZarr
+    from kerchunk.zarr import single_zarr
+
+    with TemporaryDirectory() as directory:
+        paths = [Path(directory) / name for name in ("first.zarr", "second.zarr")]
+        for path, time, temperature in zip(paths, ([0, 1], [2, 3]), ([12, 14], [15, 16])):
+            ds = xr.Dataset(
+                {"temperature": ("time", temperature)}, coords={"time": time}
+            )
+            ds.to_zarr(path, zarr_format=2, consolidated=False)
+
+        refs = [single_zarr(str(path)) for path in paths]
+        combined = MultiZarrToZarr(refs, concat_dims=["time"]).translate()
+        with xr.open_dataset(
+            "reference://",
+            engine="zarr",
+            backend_kwargs={"consolidated": False, "storage_options": {"fo": combined}},
+        ) as result:
+            print(result["temperature"].values.tolist())  # [12, 14, 15, 16]
+
 Using coo_map
 ~~~~~~~~~~~~~
 
