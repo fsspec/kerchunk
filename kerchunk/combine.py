@@ -74,7 +74,10 @@ class MultiZarrToZarr:
     :param coo_dtypes: map(str, str|np.dtype)
         Coerce the final type of coordinate arrays (otherwise use numpy default)
     :param identical_dims: list[str]
-        Variables that are to be copied across from the first input dataset, because they do not vary.
+        Variables to copy from the first input dataset without checking that
+        their values match across inputs. When listing spatial coordinates here,
+        align the input grids before combining: the combiner does not regrid
+        data to match the coordinates from the first input.
     :param target_options: dict
         Storage options for opening ``path``
     :param remote_protocol: str
