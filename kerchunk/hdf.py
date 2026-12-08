@@ -550,7 +550,7 @@ class SingleHdf5ToZarr:
                 lggr.debug(f"_ARRAY_DIMENSIONS = {adims}")
                 if data is not None:
                     try:
-                        za[:] = data
+                        za[...] = data
                     except (ValueError, TypeError):
                         store_key = f"{za.path}/{'.'.join('0' * h5obj.ndim)}"
                         self.store_dict[store_key] = _filters_encode_data(
