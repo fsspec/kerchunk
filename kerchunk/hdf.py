@@ -332,7 +332,7 @@ class SingleHdf5ToZarr:
                     # Only do if h5obj.nbytes < self.inline??
                     # kwargs["data"] = h5obj[:]
                     if h5obj.nbytes < self.inline:
-                        kwargs["data"] = h5obj[:]
+                        kwargs["data"] = h5obj[()]
                     kwargs["filters"] = []
                 else:
                     try:
@@ -371,7 +371,8 @@ class SingleHdf5ToZarr:
                             if np.isscalar(h5obj):
                                 out = str(h5obj)
                             elif h5obj.ndim == 0:
-                                out = np.array(h5obj).tolist().decode()
+                                val = h5obj[()]
+                                out = val.decode() if isinstance(val, bytes) else val
                             else:
                                 out = h5obj[:]
                                 out2 = out.ravel()
@@ -550,9 +551,9 @@ class SingleHdf5ToZarr:
                 lggr.debug(f"_ARRAY_DIMENSIONS = {adims}")
                 if data is not None:
                     try:
-                        za[:] = data
+                        za[...] = data
                     except (ValueError, TypeError):
-                        store_key = f"{za.path}/{'.'.join('0' * h5obj.ndim)}"
+                        store_key = f"{za.path}/{'.'.join('0' * (h5obj.ndim or 1))}"
                         self.store_dict[store_key] = _filters_encode_data(
                             data, kwargs["filters"]
                         )

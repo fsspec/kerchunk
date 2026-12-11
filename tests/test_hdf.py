@@ -448,3 +448,57 @@ def test_malicious_chunks():
         store = ReferenceFileSystem(ref, target=fname, asynchronous=True).get_mapper()
         data = zarr.group(store)["data"][:]
         assert (data == np.arange(8, dtype=np.int32)).all()
+
+
+@pytest.mark.parametrize(
+    "encoding,value,expected",
+    [
+        ("utf-8", "test", "test"),
+        ("utf-8", "", ""),
+        ("utf-8", "héllo", "héllo"),
+        ("ascii", b"test", "test"),
+    ],
+)
+def test_scalar_vlen_string(tmp_path, encoding, value, expected):
+    import h5py
+    import ujson
+
+    fn = str(tmp_path / f"scalar_{encoding}.h5")
+    with h5py.File(fn, "w") as f:
+        f.create_dataset(
+            "data", data=value, shape=None, dtype=h5py.string_dtype(encoding)
+        )
+
+    refs = SingleHdf5ToZarr(fn, error="raise").translate()
+    refs = ujson.loads(ujson.dumps(refs))
+
+    localfs = AsyncFileSystemWrapper(fsspec.filesystem("file"))
+    store = refs_as_store(refs, fs=localfs)
+    z = zarr.open(store, zarr_format=2)
+    assert z["data"].shape == ()
+    assert z["data"][()] == expected
+
+    ds = xr.open_dataset(
+        store, engine="zarr", zarr_format=2, backend_kwargs=dict(consolidated=False)
+    )
+    assert ds["data"].shape == ()
+    assert ds["data"].values.item() == expected
+
+
+def test_scalar_compact_dataset(tmp_path):
+    import h5py
+
+    fn = str(tmp_path / "scalar_compact.h5")
+    with h5py.File(fn, "w") as f:
+        dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+        dcpl.set_layout(h5py.h5d.COMPACT)
+        space = h5py.h5s.create(h5py.h5s.SCALAR)
+        dset_id = h5py.h5d.create(f.id, b"c_int", h5py.h5t.STD_I32LE, space, dcpl=dcpl)
+        dset_id.write(h5py.h5s.ALL, h5py.h5s.ALL, np.array(42, dtype=np.int32))
+
+    refs = SingleHdf5ToZarr(fn, error="raise").translate()
+    localfs = AsyncFileSystemWrapper(fsspec.filesystem("file"))
+    store = refs_as_store(refs, fs=localfs)
+    z = zarr.open(store, zarr_format=2)
+    assert z["c_int"].shape == ()
+    assert z["c_int"][()] == 42
