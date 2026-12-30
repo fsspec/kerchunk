@@ -681,19 +681,48 @@ def merge_vars(files, storage_options=None):
     """
     if isinstance(files[0], collections.abc.Mapping):
         fo_list = files
-        merged = fo_list[0].copy()
-        for file in fo_list[1:]:
-            refs = file["refs"]
-            merged["refs"].update(refs)
     else:
-        fo_list = fsspec.open_files(files, mode="rb", **(storage_options or {}))
-        with fo_list[0] as f:
-            merged = ujson.load(f)
-        for file in fo_list[1:]:
+        fo_list = []
+        for file in fsspec.open_files(files, mode="rb", **(storage_options or {})):
             with file as f:
-                refs = ujson.load(f)["refs"]
-            merged["refs"].update(refs)
-    return merged
+                fo_list.append(ujson.load(f))
+            merged = dict(fo_list[0])
+            merged["refs"] = {
+                key: list(ref) if isinstance(ref, list) else ref
+                for key, ref in fo_list[0]["refs"].items()
+            }
+            templates = dict(fo_list[0].get("templates") or {})
+            for file in fo_list[1:]:
+                incoming = file.get("templates") or {}
+                renames = {}
+                for name, value in incoming.items():
+                    for old, new in renames.items():
+                        value = value.replace("{" + old + "}", "{" + new + "}")
+                    if name not in templates:
+                        templates[name] = value
+                    elif templates[name] != value:
+                        suffix = 2
+                        while True:
+                            candidate = f"{name}_{suffix}"
+                            if candidate not in incoming and (
+                                candidate not in templates or templates[candidate] == value
+                            ):
+                                break
+                            suffix += 1
+                        renames[name] = candidate
+                        templates[candidate] = value
+                for key, ref in file["refs"].items():
+                    if isinstance(ref, list):
+                        ref = list(ref)
+                        if renames and ref and isinstance(ref[0], str):
+                            for old, new in renames.items():
+                                ref[0] = ref[0].replace(
+                                    "{" + old + "}", "{" + new + "}"
+                                )
+                    merged["refs"][key] = ref
+            if templates:
+                merged["templates"] = templates
+            return merged
 
 
 def concatenate_arrays(
