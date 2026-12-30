@@ -825,6 +825,38 @@ def test_merge_vars():
     assert list(merge["refs"]) == ["item1", "item2"]
 
 
+def test_merge_vars_templates():
+    a = {
+        "version": 1,
+        "templates": {"u": "https://example.com/a"},
+        "refs": {"item1": ["{u}/data", 0, 1]},
+    }
+    b = {
+        "version": 1,
+        "templates": {"u": "https://example.com/b", "v": "https://example.com/c"},
+        "refs": {"item2": ["{u}/data", 0, 1], "item3": ["{v}/data"]},
+    }
+    c = {
+        "version": 1,
+        "templates": {"u": "https://example.com/a"},
+        "refs": {"item4": ["{u}/data"]},
+    }
+    merge = kerchunk.combine.merge_vars([a, b, c])
+    assert merge["templates"] == {
+        "u": "https://example.com/a",
+        "u_2": "https://example.com/b",
+        "v": "https://example.com/c",
+    }
+    assert merge["refs"]["item1"] == ["{u}/data", 0, 1]
+    assert merge["refs"]["item2"] == ["{u_2}/data", 0, 1]
+    assert merge["refs"]["item3"] == ["{v}/data"]
+    assert merge["refs"]["item4"] == ["{u}/data"]
+    # inputs are not mutated
+    assert a["templates"] == {"u": "https://example.com/a"}
+    assert list(a["refs"]) == ["item1"]
+    assert b["refs"]["item2"] == ["{u}/data", 0, 1]
+
+
 def test_bad_coo_warning(refs):
     def f(*_, **__):
         return 1
